@@ -12,17 +12,19 @@ export class TransferController {
   constructor(private transferService: TransferService) {}
 
   @Post()
-  @Roles(UserRole.BRANCH_MANAGER, UserRole.SUPER_ADMIN)
+  @Roles(UserRole.BRANCH_MANAGER, UserRole.SUPER_ADMIN, UserRole.OVERALL_MANAGER)
   async createTransfer(@Body() dto: CreateTransferDto, @Request() req) {
     return this.transferService.createTransfer(req.user.userId, dto);
   }
 
   @Get()
+  @Roles(UserRole.BRANCH_MANAGER, UserRole.SUPER_ADMIN, UserRole.OVERALL_MANAGER)
   async getTransfers(@Query() filters: TransferFilterDto, @Request() req) {
     return this.transferService.getTransfers(req.user.userId, filters);
   }
 
   @Get(':id')
+  @Roles(UserRole.BRANCH_MANAGER, UserRole.SUPER_ADMIN, UserRole.OVERALL_MANAGER)
   async getTransfer(@Param('id') id: string, @Request() req) {
     return this.transferService.getTransferById(id, req.user.userId);
   }

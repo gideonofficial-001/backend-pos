@@ -468,6 +468,10 @@ export class TransferService {
 
     const where: Prisma.TransferWhereInput = {};
 
+    const isAdminOrOverallManager =
+      user.role === UserRole.SUPER_ADMIN ||
+      user.role === UserRole.OVERALL_MANAGER;
+
     if (user.role === UserRole.BRANCH_MANAGER) {
       // Branch managers only see transfers involving their branch
       where.OR = [
@@ -475,10 +479,11 @@ export class TransferService {
         { toBranchId: user.branchId },
       ];
     }
-    // SUPER_ADMIN and OVERALL_MANAGER can see all transfers for operational purposes,
-    // but they receive NO transfer notifications (handled in NotificationsService)
 
-    if (filters?.status && filters.status !== 'all') {
+    if (isAdminOrOverallManager) {
+      // Admin and Overall Manager only view completed transfer histories; pending transfers are never displayed
+      where.status = TransferStatus.COMPLETED;
+    } else if (filters?.status && filters.status !== 'all') {
       where.status = filters.status as TransferStatus;
     }
 
