@@ -193,14 +193,12 @@ export class TransfersService {
 
     if (!user) throw new NotFoundException('User not found');
 
-    const isAdminOrOverallManager =
-      user.role === UserRole.SUPER_ADMIN ||
-      user.role === UserRole.OVERALL_MANAGER;
+    const isOverallManager = user.role === UserRole.OVERALL_MANAGER;
 
     const where: any = {};
 
-    if (isAdminOrOverallManager) {
-      // Admin and Overall Manager only view completed transfer histories; pending transfers should not be displayed
+    if (isOverallManager) {
+      // Overall Manager only views completed transfer histories; pending transfers should not be displayed
       where.status = TransferStatus.COMPLETED;
     } else {
       if (user.branchId) {
