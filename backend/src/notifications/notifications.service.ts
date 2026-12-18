@@ -110,9 +110,11 @@ export class NotificationsService {
   // ── Pending approvals (scoped by branch for branch managers) ───────────────
 
   async getPendingApprovals(userId?: string, userRole?: UserRole) {
-    // Scope approvals based on branch assignment:
-    // Branch managers (and branch-assigned admins) only count items for their branch.
-    // Global admins (SUPER_ADMIN without branchId) see all approvals.
+    // Scope approvals based on branch assignment and role:
+    // - Branch managers only count items for their branch (and do not count admin device approvals or global approvals in `total`).
+    // - Overall Managers see pending returns + expenses (devices & transfers are excluded from Notifications Pending Approvals).
+    // - Super Admins see pending returns + devices + expenses in Notifications Pending Approvals (transfers are shown on Transfers page).
+    let effectiveRole = userRole;
     let transferWhere: any = { status: 'PENDING' };
     let returnWhere: any = { status: 'PENDING' };
     let expenseWhere: any = { status: 'PENDING' };
@@ -122,6 +124,9 @@ export class NotificationsService {
         where: { id: userId },
         select: { branchId: true, role: true },
       });
+      if (user) {
+        effectiveRole = user.role;
+      }
       if (user?.branchId) {
         const isGlobalAdmin =
           (user.role === UserRole.SUPER_ADMIN || user.role === UserRole.OVERALL_MANAGER) &&
@@ -147,21 +152,34 @@ export class NotificationsService {
       }
     }
 
+    const isSuperAdmin = effectiveRole === UserRole.SUPER_ADMIN;
+    const isOverallManager = effectiveRole === UserRole.OVERALL_MANAGER;
+
     const [pendingReturns, pendingDevices, pendingTransfers, pendingExpenses] =
       await Promise.all([
         this.prisma.return.count({ where: returnWhere }),
-        this.prisma.device.count({ where: { status: 'PENDING' } }),
-        this.prisma.transfer.count({ where: transferWhere }),
+        isSuperAdmin
+          ? this.prisma.device.count({ where: { status: 'PENDING' } })
+          : Promise.resolve(0),
+        isOverallManager
+          ? Promise.resolve(0)
+          : this.prisma.transfer.count({ where: transferWhere }),
         this.prisma.expense.count({ where: expenseWhere }),
       ]);
+
+    // `total` strictly matches what is rendered in Notifications > Pending Approvals
+    const total = isSuperAdmin
+      ? pendingReturns + pendingDevices + pendingExpenses
+      : isOverallManager
+      ? pendingReturns + pendingExpenses
+      : 0;
 
     return {
       pendingReturns,
       pendingDevices,
       pendingTransfers,
       pendingExpenses,
-      total:
-        pendingReturns + pendingDevices + pendingTransfers + pendingExpenses,
+      total,
     };
   }
 

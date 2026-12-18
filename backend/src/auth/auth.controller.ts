@@ -5,8 +5,10 @@ import { AuthService } from './auth.service';
 import { LoginDto } from './dto/login.dto';
 import { RequestDeviceCodeDto } from './dto/request-device-code.dto';
 import { VerifyDeviceCodeDto } from './dto/verify-device-code.dto';
+import { LockoutCheckDto } from './dto/lockout-check.dto';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { GetUser } from './decorators/get-user.decorator';
+import { RateLimit } from '../common/guards/rate-limit.guard';
 
 @ApiTags('Authentication')
 @Controller('auth')
@@ -14,6 +16,12 @@ export class AuthController {
   constructor(private authService: AuthService) {}
 
   @Post('login')
+  @RateLimit({
+    max: 12,
+    windowMs: 15 * 60 * 1000,
+    keyPrefix: 'auth_login',
+    message: 'Too many sign-in attempts from your network. Please wait or contact support.',
+  })
   @ApiOperation({ summary: 'Login with email and password' })
   async login(
     @Body() loginDto: LoginDto,
@@ -28,28 +36,69 @@ export class AuthController {
     return this.authService.login(loginDto, realIp, userAgent);
   }
 
+  @Post('lockout-status')
+  @RateLimit({
+    max: 30,
+    windowMs: 60 * 1000,
+    keyPrefix: 'auth_lockout_status',
+  })
+  @ApiOperation({ summary: 'Check if device or IP is currently locked out from login' })
+  async checkLockoutStatus(
+    @Body() dto: LockoutCheckDto,
+    @Ip() ipAddress: string,
+    @Headers('user-agent') userAgent: string,
+    @Req() req: Request,
+  ) {
+    const realIp =
+      (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
+      ipAddress;
+    return this.authService.checkLockoutStatus(dto.deviceFingerprint, realIp, userAgent);
+  }
+
   @Post('device/request')
+  @RateLimit({
+    max: 5,
+    windowMs: 15 * 60 * 1000,
+    keyPrefix: 'auth_device_request',
+  })
   @ApiOperation({ summary: 'Request device authorization code' })
   async requestDeviceCode(
     @Body() requestDto: RequestDeviceCodeDto,
     @Ip() ip: string,
     @Req() req: any,
   ) {
+    const realIp =
+      (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
+      ip ||
+      req.ip ||
+      'unknown';
     return this.authService.requestDeviceCode(requestDto, {
-      ipAddress: ip || req.ip || 'unknown',
+      ipAddress: realIp,
       userAgent: req.headers['user-agent'] || 'unknown',
     });
   }
 
   @Post('device/verify')
+  @RateLimit({
+    max: 5,
+    windowMs: 15 * 60 * 1000,
+    keyPrefix: 'auth_device_verify',
+    keyByBodyField: 'requestId',
+    message: 'Too many OTP verification attempts. Please wait 15 minutes or request a new code.',
+  })
   @ApiOperation({ summary: 'Verify device authorization code' })
   async verifyDeviceCode(
     @Body() verifyDto: VerifyDeviceCodeDto,
     @Ip() ip: string,
     @Req() req: any,
   ) {
+    const realIp =
+      (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
+      ip ||
+      req.ip ||
+      'unknown';
     return this.authService.verifyDeviceCode(verifyDto, {
-      ipAddress: ip || req.ip || 'unknown',
+      ipAddress: realIp,
       userAgent: req.headers['user-agent'] || 'unknown',
     });
   }

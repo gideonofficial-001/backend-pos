@@ -23,7 +23,7 @@ export class ReturnsController {
   }
 
   @Get()
-  @Roles(UserRole.SUPER_ADMIN, UserRole.BRANCH_MANAGER)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.OVERALL_MANAGER, UserRole.BRANCH_MANAGER)
   @ApiOperation({ summary: 'Get all return requests' })
   async findAll(
     @Query('branchId') branchId?: string,

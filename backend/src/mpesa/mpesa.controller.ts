@@ -2,6 +2,7 @@ import { Controller, Post, Get, Body, Param, UseGuards } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { MpesaService } from './mpesa.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { SkipRateLimit } from '../common/guards/rate-limit.guard';
 
 @ApiTags('M-Pesa')
 @Controller('mpesa')
@@ -46,6 +47,7 @@ export class MpesaController {
 
   // ✅ Safaricom callback — intentionally public, no JWT guard
   @Post('callback')
+  @SkipRateLimit()
   @ApiOperation({ summary: 'Safaricom webhook callback (public — Safaricom IP only)' })
   async handleCallback(@Body() callbackData: any) {
     return this.mpesaService.handleCallback(callbackData);

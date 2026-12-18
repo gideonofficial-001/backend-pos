@@ -8,6 +8,7 @@ import {
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
+import { createHash } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { DevicesService } from '../devices/devices.service';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
@@ -29,6 +30,54 @@ export class AuthService {
     private geoService: GeolocationService,
   ) {}
 
+  private buildClientKey(ipAddress: string, userAgent?: string): string {
+    return (
+      'ip:' +
+      createHash('sha256')
+        .update(`${ipAddress || 'unknown'}|${userAgent || ''}`)
+        .digest('hex')
+        .slice(0, 32)
+    );
+  }
+
+  async checkLockoutStatus(
+    deviceFingerprint: string | undefined,
+    ipAddress: string,
+    userAgent: string,
+  ) {
+    const now = new Date();
+    const clientKey = this.buildClientKey(ipAddress, userAgent);
+
+    const lockWhereOr: any[] = [
+      { email: '__ip_lock__', deviceId: clientKey },
+    ];
+    if (deviceFingerprint) {
+      lockWhereOr.push({ deviceId: deviceFingerprint });
+    }
+
+    const activeLock = await this.prisma.loginAttempt.findFirst({
+      where: {
+        lockedUntil: { gt: now },
+        OR: lockWhereOr,
+      },
+      orderBy: { lockedUntil: 'desc' },
+    });
+
+    if (activeLock?.lockedUntil) {
+      const remainingSeconds = Math.ceil(
+        (activeLock.lockedUntil.getTime() - now.getTime()) / 1000,
+      );
+      const remainingMinutes = Math.max(1, Math.ceil(remainingSeconds / 60));
+      return {
+        locked: true,
+        lockedUntil: activeLock.lockedUntil.toISOString(),
+        message: `Sign-in has been temporarily locked after too many failed attempts. Please wait ${remainingMinutes} minute${remainingMinutes > 1 ? 's' : ''} or contact support below.`,
+      };
+    }
+
+    return { locked: false };
+  }
+
   async login(loginDto: LoginDto, ipAddress: string, userAgent: string) {
     const {
       email,
@@ -40,30 +89,42 @@ export class AuthService {
       deviceFingerprint,
     } = loginDto;
 
-    const deviceId = deviceFingerprint || ipAddress || 'unknown';
+    const normalizedEmail = email.trim().toLowerCase();
+    const clientKey = this.buildClientKey(ipAddress, userAgent);
+    const deviceId = deviceFingerprint || clientKey;
     const now = new Date();
+    const MAX_ATTEMPTS = 7;
 
-    // 0. Check Login Throttling (Requirement 5)
-    const existingAttempt = await this.prisma.loginAttempt.findUnique({
+    // 0. Check Login Throttling across account, device, and IP+browser (blocks new-tab / email-switch / incognito bypass)
+    const activeLock = await this.prisma.loginAttempt.findFirst({
       where: {
-        email_deviceId: { email, deviceId },
+        lockedUntil: { gt: now },
+        OR: [
+          { email: normalizedEmail, deviceId },
+          { email: '__device_lock__', deviceId },
+          { email: '__ip_lock__', deviceId: clientKey },
+          { email: normalizedEmail },
+        ],
       },
+      orderBy: { lockedUntil: 'desc' },
     });
 
-    if (existingAttempt?.lockedUntil && existingAttempt.lockedUntil > now) {
+    if (activeLock?.lockedUntil) {
       const remainingSeconds = Math.ceil(
-        (existingAttempt.lockedUntil.getTime() - now.getTime()) / 1000,
+        (activeLock.lockedUntil.getTime() - now.getTime()) / 1000,
       );
-      const remainingMinutes = Math.ceil(remainingSeconds / 60);
-      throw new ForbiddenException(
-        `Your account/device is locked due to 7 consecutive failed login attempts. Try again in ${remainingMinutes} minute${remainingMinutes > 1 ? 's' : ''} or contact your system administrator for assistance.`,
-      );
+      const remainingMinutes = Math.max(1, Math.ceil(remainingSeconds / 60));
+      throw new ForbiddenException({
+        message: `Sign-in is locked after ${MAX_ATTEMPTS} failed login attempts. Try again in ${remainingMinutes} minute${remainingMinutes > 1 ? 's' : ''} or contact support.`,
+        locked: true,
+        lockedUntil: activeLock.lockedUntil.toISOString(),
+      });
     }
 
     const handleFailedAttempt = async (foundUser?: any, reason?: string) => {
       await this.recordFailedLogin(
         foundUser?.id ?? null,
-        email,
+        normalizedEmail,
         ipAddress,
         userAgent,
         latitude,
@@ -71,44 +132,68 @@ export class AuthService {
         reason || 'Authentication failed',
       );
 
-      const isLockoutExpired = existingAttempt?.lockedUntil && existingAttempt.lockedUntil <= now;
-      const count = isLockoutExpired ? 1 : (existingAttempt?.attemptCount || 0) + 1;
-      const MAX_ATTEMPTS = 7;
-      const isLocked = count >= MAX_ATTEMPTS;
-      const lockedUntil = isLocked ? new Date(now.getTime() + 10 * 60 * 1000) : null;
+      const keys = [
+        { email: normalizedEmail, deviceId },
+        { email: '__device_lock__', deviceId },
+        { email: '__ip_lock__', deviceId: clientKey },
+      ];
 
-      await this.prisma.loginAttempt.upsert({
-        where: { email_deviceId: { email, deviceId } },
-        update: {
-          attemptCount: count,
-          lockedUntil,
-          success: false,
-        },
-        create: {
-          email,
-          deviceId,
-          userId: foundUser?.id ?? null,
-          attemptCount: count,
-          lockedUntil,
-          success: false,
-        },
+      const existingRows = await this.prisma.loginAttempt.findMany({
+        where: { OR: keys },
       });
 
-      if (isLocked) {
-        throw new ForbiddenException(
-          `Your account/device has been locked for 10 minutes due to 7 consecutive failed login attempts. Please contact your system administrator.`,
+      const nextCounts = keys.map((k) => {
+        const row = existingRows.find(
+          (r) => r.email === k.email && r.deviceId === k.deviceId,
         );
+        const expired = row?.lockedUntil && row.lockedUntil <= now;
+        return expired ? 1 : (row?.attemptCount || 0) + 1;
+      });
+
+      const highestCount = Math.max(...nextCounts);
+      const isLocked = highestCount >= MAX_ATTEMPTS;
+      const lockedUntil = isLocked
+        ? new Date(now.getTime() + 10 * 60 * 1000)
+        : null;
+
+      await Promise.all(
+        keys.map((k, idx) =>
+          this.prisma.loginAttempt.upsert({
+            where: { email_deviceId: k },
+            update: {
+              attemptCount: nextCounts[idx],
+              lockedUntil,
+              success: false,
+            },
+            create: {
+              email: k.email,
+              deviceId: k.deviceId,
+              userId: k.email === normalizedEmail ? (foundUser?.id ?? null) : null,
+              attemptCount: nextCounts[idx],
+              lockedUntil,
+              success: false,
+            },
+          }),
+        ),
+      );
+
+      if (isLocked && lockedUntil) {
+        throw new ForbiddenException({
+          message: `Sign-in has been locked for 10 minutes after ${MAX_ATTEMPTS} failed login attempts. Please contact support.`,
+          locked: true,
+          lockedUntil: lockedUntil.toISOString(),
+        });
       }
 
-      const remaining = MAX_ATTEMPTS - count;
+      const remaining = Math.max(1, MAX_ATTEMPTS - highestCount);
       throw new UnauthorizedException(
-        `Incorrect email or password. ${remaining} attempt${remaining !== 1 ? 's' : ''} remaining before a 10-minute lockout.`,
+        `Incorrect email or password. ${remaining} attempt${remaining !== 1 ? 's' : ''} remaining before lockout.`,
       );
     };
 
-    // 1. Find user
-    const user = await this.prisma.user.findUnique({
-      where: { email },
+    // 1. Find user (case-insensitive email lookup)
+    const user = await this.prisma.user.findFirst({
+      where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
       include: { branch: true, managedBranch: true },
     });
 
@@ -131,7 +216,7 @@ export class AuthService {
       await this.auditLogsService.create({
         action: 'LOGIN',
         entityType: 'USER',
-        description: `Failed login attempt for ${email} — incorrect password`,
+        description: `Failed login attempt for ${normalizedEmail} — incorrect password`,
         ipAddress,
         userAgent,
       });
@@ -141,7 +226,13 @@ export class AuthService {
 
     // Clear failed login attempts upon successful password validation
     await this.prisma.loginAttempt.deleteMany({
-      where: { email, deviceId },
+      where: {
+        OR: [
+          { email: normalizedEmail, deviceId },
+          { email: '__device_lock__', deviceId },
+          { email: '__ip_lock__', deviceId: clientKey },
+        ],
+      },
     }).catch(() => {});
 
     // 3. Check account status
@@ -234,6 +325,7 @@ export class AuthService {
       const deviceCheck = await this.devicesService.validateDevice(
         user.id,
         deviceFingerprint,
+        { userAgent, deviceType },
       );
 
       if (!deviceCheck.isAuthorized) {
@@ -265,6 +357,9 @@ export class AuthService {
             region:  locationRegion,
             country: locationCountry,
             isp:     locationIsp,
+            forceReverify: Boolean(
+              deviceCheck.deviceMismatch || deviceCheck.legacyCollision,
+            ),
           },
         );
 
@@ -374,7 +469,9 @@ export class AuthService {
   ) {
     const { email, deviceFingerprint } = requestDto;
 
-    const user = await this.prisma.user.findUnique({ where: { email } });
+    const user = await this.prisma.user.findFirst({
+      where: { email: { equals: email.trim().toLowerCase(), mode: 'insensitive' } },
+    });
     if (!user) {
       throw new UnauthorizedException('User not found');
     }

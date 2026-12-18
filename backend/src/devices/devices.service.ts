@@ -84,7 +84,16 @@ export class DevicesService {
     });
   }
 
-  async validateDevice(userId: string, fingerprint: string) {
+  async validateDevice(
+    userId: string,
+    fingerprint: string,
+    meta?: { userAgent?: string; deviceType?: string },
+  ) {
+    // Reject legacy short Base64("Mozilla/...") colliding fingerprints so distinct devices must verify cleanly
+    if (fingerprint.startsWith('TW96aWxs') && fingerprint.length <= 48) {
+      return { isAuthorized: false, legacyCollision: true };
+    }
+
     const device = await this.prisma.device.findFirst({
       where: { userId, fingerprint },
     });
@@ -93,6 +102,18 @@ export class DevicesService {
 
     if (device.status !== DeviceStatus.APPROVED) {
       return { isAuthorized: false, deviceRequestId: device.id };
+    }
+
+    // Extra guard: if localStorage was copied across different device classes (e.g. Mobile <-> Desktop), require OTP
+    if (meta?.userAgent && device.name) {
+      const incomingType = this.parseDeviceDetails(meta.userAgent).deviceType;
+      const storedPrefix = device.name.split(':')[0]?.trim();
+      if (
+        (storedPrefix === 'Desktop' || storedPrefix === 'Mobile' || storedPrefix === 'Tablet') &&
+        storedPrefix !== incomingType
+      ) {
+        return { isAuthorized: false, deviceMismatch: true, deviceRequestId: device.id };
+      }
     }
 
     return { isAuthorized: true };
@@ -110,6 +131,7 @@ export class DevicesService {
       region?: string;
       country?: string;
       isp?: string;
+      forceReverify?: boolean;
     },
   ) {
     const existingDevice = await this.prisma.device.findFirst({
@@ -117,14 +139,13 @@ export class DevicesService {
     });
 
     if (existingDevice) {
-      // 🚀 THE FIX: If it was revoked, delete the old record so they can start fresh!
-      if (existingDevice.status === 'REVOKED') {
+      if (existingDevice.status === 'REVOKED' || deviceInfo.forceReverify) {
         await this.prisma.device.delete({
           where: { id: existingDevice.id },
         });
-        this.logger.log(`[DevicesService] Deleted revoked device for user ${userId} to allow re-enrollment.`);
+        this.logger.log(`[DevicesService] Deleted revoked/mismatched device for user ${userId} to allow re-enrollment.`);
       } else {
-        // If it is PENDING or APPROVED, return it normally
+        // If it is PENDING, return it normally without creating duplicate notifications
         return { requestId: existingDevice.id, status: existingDevice.status };
       }
     }

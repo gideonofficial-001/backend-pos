@@ -163,8 +163,18 @@ export class ExpensesService {
   }
 
   async findAll(query?: { branchId?: string; status?: string; user?: any }) {
-    if (query?.branchId) {
-      await this.ensureDailyPettyCash(query.branchId);
+    const isBranchScoped =
+      query?.user?.role === UserRole.BRANCH_MANAGER ||
+      (query?.user?.branchId &&
+        query.user.role !== UserRole.SUPER_ADMIN &&
+        query.user.role !== UserRole.OVERALL_MANAGER);
+
+    const effectiveBranchId = isBranchScoped
+      ? query?.user?.branchId
+      : query?.branchId;
+
+    if (effectiveBranchId) {
+      await this.ensureDailyPettyCash(effectiveBranchId);
     } else {
       const activeBranches = await this.prisma.branch.findMany({
         where: { isActive: true },
@@ -176,7 +186,7 @@ export class ExpensesService {
     }
 
     const where: any = {};
-    if (query?.branchId) where.branchId = query.branchId;
+    if (effectiveBranchId) where.branchId = effectiveBranchId;
     if (query?.status) where.status = query.status;
 
     return this.prisma.expense.findMany({
