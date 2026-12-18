@@ -30,7 +30,7 @@ async function bootstrap() {
   const rawFrontendUrl = configService.get<string>('FRONTEND_URL') || '';
   const configuredOrigins = rawFrontendUrl
     .split(',')
-    .map((o) => o.trim())
+    .map((o) => o.trim().replace(/\/+$/, ''))
     .filter(Boolean);
 
   const allowedOrigins = [
@@ -42,7 +42,8 @@ async function bootstrap() {
     origin: (origin, callback) => {
       // Allow server-to-server requests & proxy requests with no Origin header
       if (!origin) return callback(null, true);
-      if (allowedOrigins.includes(origin)) return callback(null, true);
+      const normalizedOrigin = origin.replace(/\/+$/, '');
+      if (allowedOrigins.includes(normalizedOrigin)) return callback(null, true);
       callback(new Error(`CORS: origin "${origin}" is not allowed`));
     },
     credentials: true,
